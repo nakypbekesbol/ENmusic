@@ -1,0 +1,208 @@
+package com.enmusic.app
+
+import android.Manifest
+import android.content.ComponentName
+import android.os.Build
+import android.os.Bundle
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.media3.common.Player
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import com.enmusic.app.data.SettingsStore
+import com.enmusic.app.data.Track
+import com.enmusic.app.data.TrackRepository
+import com.enmusic.app.playback.PlaybackService
+import com.enmusic.app.ui.library.LibraryScreen
+import com.enmusic.app.ui.player.MiniPlayer
+import com.enmusic.app.ui.player.PlayerMenuActions
+import com.enmusic.app.ui.player.PlayerScreen
+import com.enmusic.app.ui.search.SearchScreen
+import com.enmusic.app.ui.settings.SettingsScreen
+import com.enmusic.app.ui.sound.BottomNav
+import com.enmusic.app.ui.sound.SoundScreen
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.guava.await
+import kotlinx.coroutines.launch
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val transparent = android.graphics.Color.TRANSPARENT
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(transparent),
+            navigationBarStyle = SystemBarStyle.dark(transparent)
+        )
+        setContent { App() }
+    }
+}
+
+@Composable
+private fun App() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val settings = remember { SettingsStore(context.applicationContext) }
+    var tracks by remember { mutableStateOf<List<Track>>(emptyList()) }
+    var controller by remember { mutableStateOf<MediaController?>(null) }
+    var queueEmpty by remember { mutableStateOf(true) }
+    var tab by rememberSaveable { mutableIntStateOf(0) }
+    var libraryReset by remember { mutableIntStateOf(0) }
+    var playerOpen by rememberSaveable { mutableStateOf(false) }
+
+    DisposableEffect(tracks, controller) {
+        PlayerMenuActions.findTrack = { mediaId ->
+            tracks.firstOrNull { it.id.toString() == mediaId }
+        }
+        PlayerMenuActions.onDeleteTrack = { mediaId ->
+            val target = tracks.firstOrNull { it.id.toString() == mediaId }
+            val player = controller
+            if (player != null) {
+                val idx = (0 until player.mediaItemCount).firstOrNull {
+                    player.getMediaItemAt(it).mediaId == mediaId
+                }
+                if (idx != null) {
+                    player.removeMediaItem(idx)
+                    if (player.mediaItemCount == 0) playerOpen = false
+                }
+            }
+            if (target != null) {
+                val deleted = runCatching {
+                    context.contentResolver.delete(target.uri, null, null) > 0
+                }.getOrDefault(false)
+                tracks = tracks.filterNot { it.id == target.id }
+                Toast.makeText(
+                    context,
+                    if (deleted) "Трек удалён" else "Трек убран из очереди и списка",
+                    Toast.LENGTH_SHORT
+                ).show()
+            } else {
+                Toast.makeText(context, "Трек убран из очереди", Toast.LENGTH_SHORT).show()
+            }
+        }
+        PlayerMenuActions.onNavigateLibrary = { categoryId, groupName ->
+            playerOpen = false
+            tab = 0
+            val label = when (categoryId) {
+                "folders" -> "Папка"
+                "genres" -> "Жанр"
+                "artists" -> "Исполнитель"
+                "albums" -> "Альбом"
+                else -> "Раздел"
+            }
+            val msg = if (!groupName.isNullOrBlank()) "$label: $groupName" else "Открыта библиотека"
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        }
+        onDispose {
+            PlayerMenuActions.findTrack = null
+            PlayerMenuActions.onDeleteTrack = null
+            PlayerMenuActions.onNavigateLibrary = null
+        }
+    }
+
+    val audioPermission =
+        if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_AUDIO
+        else Manifest.permission.READ_EXTERNAL_STORAGE
+
+    val launcher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { result ->
+        if (result[audioPermission] == true) {
+            scope.launch {
+                tracks = TrackRepository(context.applicationContext).loadTracks()
+            }
+        }
+    }
+
+    val future = remember {
+        val token = SessionToken(context, ComponentName(context, PlaybackService::class.java))
+        MediaController.Builder(context, token).buildAsync()
+    }
+    DisposableEffect(future) {
+        onDispose { MediaController.releaseFuture(future) }
+    }
+
+    LaunchedEffect(future) {
+        val player = future.await()
+        if (player.mediaItemCount == 0) {
+            player.shuffleModeEnabled = settings.shuffle.first()
+        } else {
+            settings.setShuffle(player.shuffleModeEnabled)
+        }
+        queueEmpty = player.mediaItemCount == 0
+        player.addListener(object : Player.Listener {
+            override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
+                scope.launch { settings.setShuffle(shuffleModeEnabled) }
+            }
+
+            override fun onEvents(player: Player, events: Player.Events) {
+                queueEmpty = player.mediaItemCount == 0
+            }
+        })
+        controller = player
+    }
+
+    LaunchedEffect(Unit) {
+        val permissions = mutableListOf(audioPermission)
+        if (Build.VERSION.SDK_INT >= 33) permissions += Manifest.permission.POST_NOTIFICATIONS
+        launcher.launch(permissions.toTypedArray())
+    }
+
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+        BackHandler(tab != 0) { tab = 0 }
+        when (tab) {
+            0 -> key(libraryReset) {
+                LibraryScreen(tracks, queueEmpty) { list, index ->
+                    controller?.run {
+                        setMediaItems(list.map { it.toMediaItem() }, index, 0L)
+                        prepare()
+                        play()
+                    }
+                }
+            }
+            1 -> SoundScreen()
+            2 -> SettingsScreen()
+            else -> SearchScreen(tracks, onBack = { tab = 0 }) { list, index ->
+                controller?.run {
+                    setMediaItems(list.map { it.toMediaItem() }, index, 0L)
+                    prepare()
+                    play()
+                }
+            }
+        }
+        if (tab != 3) BottomNav(
+            selected = tab,
+            onSelect = {
+                if (it == 0 && tab == 0) libraryReset++
+                tab = it
+            },
+            modifier = Modifier.align(Alignment.BottomCenter),
+            miniPlayer = { controller?.let { p -> MiniPlayer(p) { playerOpen = true } } }
+        )
+        BackHandler(playerOpen) { playerOpen = false }
+        AnimatedVisibility(
+            visible = playerOpen && !queueEmpty,
+            enter = slideInVertically { it },
+            exit = slideOutVertically { it }
+        ) {
+            controller?.let { p -> PlayerScreen(p) { playerOpen = false } }
+        }
+    }
+}
